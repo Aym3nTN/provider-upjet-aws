@@ -590,7 +590,7 @@ var TerraformPluginSDKExternalNameConfigs = map[string]config.ExternalName{
 	//
 	// config.NameAsIdentifier did not work, the identifier for the resource turned out to be an ARN
 	// arn:aws:cloudformation:us-west-1:123456789123:stack/networking-stack/1e691240-6f2c-11ed-8f91-06094dc221f3
-	"aws_cloudformation_stack": TemplatedStringAsIdentifierWithNoName(fullARNTemplate("cloudformation", "stack/{{ .parameters.name }}/{{ .external_name }}")),
+	"aws_cloudformation_stack": cloudformationStack(),
 	// CloudFormation StackSets can be imported using the name
 	"aws_cloudformation_stack_set": config.NameAsIdentifier,
 	// Cloudformation Stacks Instances imported using the StackSet name, target
@@ -3692,6 +3692,52 @@ func s3BucketIdentifier() config.ExternalName {
 			return "", errors.New("bucket field must be a string")
 		}
 		return idStr, nil
+	}
+	return e
+}
+
+// cloudformationStack lets the resource be observed/adopted by stack NAME
+// before the AWS-assigned ARN (which contains a UUID) is known. The previous
+// config (TemplatedStringAsIdentifierWithNoName with a full-ARN template using
+// {{ .external_name }} for the UUID) required the UUID to build the Terraform
+// ID. On a cold-start observe the external name is empty, so the ID resolved to
+// ".../stack/<name>/", terraform's DescribeStacks found nothing, and the
+// provider fell through to CreateStack -> AlreadyExistsException for any stack
+// name already present in AWS, with no recovery. CloudFormation's
+// DescribeStacks accepts the stack NAME as well as the ARN, so we seed the bare
+// name on a cold observe and rewrite the external name to the canonical ARN
+// after create for stable identity. See provider-upjet-aws#cloudformation-stack-adopt.
+func cloudformationStack() config.ExternalName {
+	e := config.IdentifierFromProvider
+	e.SetIdentifierArgumentFn = func(base map[string]any, externalName string) {
+		if name, ok := base["name"].(string); !ok || name == "" {
+			// external name may be the bare stack name or the full ARN
+			// (arn:...:stack/<name>/<uuid>); extract the stack name.
+			if parts := strings.Split(externalName, "/"); len(parts) >= 2 {
+				base["name"] = parts[1]
+			} else {
+				base["name"] = externalName
+			}
+		}
+	}
+	e.GetIDFn = func(_ context.Context, externalName string, parameters, _ map[string]any) (string, error) {
+		if externalName != "" {
+			// canonical ARN (after create) is used as-is
+			return externalName, nil
+		}
+		// cold start: DescribeStacks resolves by name
+		name, ok := parameters["name"].(string)
+		if !ok || name == "" {
+			return "", errors.New("name cannot be empty")
+		}
+		return name, nil
+	}
+	e.GetExternalNameFn = func(tfstate map[string]any) (string, error) {
+		id, ok := tfstate["id"].(string)
+		if !ok || id == "" {
+			return "", errors.New("id attribute missing from tfstate")
+		}
+		return id, nil
 	}
 	return e
 }
